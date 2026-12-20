@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.41.0
+
+The package now has the same tools as the hosted server at `https://zpod.cc/mcp`. Until now it lacked 23 of them. Release it only once zPod serves `GET /api/v1/episodes/{id}/transcript` and `GET /api/v1/shows/{id}/launches`; every other tool here already works against zPod today.
+
+- **Transcripts.** `get_transcript` returns an episode's transcript as text to draft show notes, a title, chapters, or a soundbite from. The default `timed` format gives paragraphs that each start with a time such as `[12:40]`, with real speaker names kept and generated labels such as `Speaker 2` left out; `text` gives the plain transcript. Long transcripts come in pages: call again with `offset` set to `nextOffset` until it is null. The reply is two text items, the paging facts as JSON and then the transcript itself. `get_chapters` returns the episode's chapters JSON, to edit and save whole with `set_chapters`. Both need the `episodes:read` scope.
+- **Statistics.** `get_show_stats` and `get_episode_stats` return downloads, unique listeners, podcast apps, devices, and countries for a range of days. `get_episode_launches` compares each new episode's first 1, 7, and 30 days with the show's usual figure, and `get_episode_stats` includes the same `launch` for one episode. They need the `stats:read` scope.
+- **Supporter tiers.** `list_tiers`, `get_tier`, `create_tier`, `update_tier`, `change_tier_price`, `archive_tier`, `unarchive_tier`, `delete_tier`, `reorder_tiers`, and `update_support_settings`. Reading needs `tiers:read`; changes need the studio owner's token and `tiers:write`. `create_tier` takes `idempotency_key`, so a retry returns the same tier.
+- **Imports.** `preview_import`, `start_import`, `list_imports`, `get_import`, `cancel_import`, `retry_import`, and `resume_import` import a podcast from its public RSS feed, as Studio does. They need the `import:write` scope.
+- **Deleting an episode.** `delete_episode` needs the show owner's token, the `episodes:write` scope, and `confirm: true` on every call. As in Studio, the first call emails the owner a link that works after two hours, and a second call with its `confirm_token` deletes. The episode's GUID is never given to another episode. There is still no tool that deletes a show or removes a custom domain.
+- `create_episode` and `update_episode` take `soundbites`. `get_show` and `update_show` read and set a show's Value 4 Value block. `update_episode` can now change a published episode's details with the `publish` scope; its date, GUID, and audio never change.
+- Descriptions now say that `get_upload_url` takes MP3, or AAC in M4A or MP4, and that `publish_episode` is safe to retry.
+
 ## 1.40.2
 
 - `set_custom_domain` describes who may use it: only the studio owner's token can save a domain, because each domain is billed to the studio's card. zPod answers 403 `owner_required` for an admin. The tool's behavior is unchanged.

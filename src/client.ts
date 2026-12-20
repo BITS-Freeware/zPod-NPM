@@ -36,7 +36,11 @@ export class ZpodApiClient {
     this.fetchImpl = config.fetchImpl ?? fetch;
   }
 
-  async request(method: string, path: string, opts?: { query?: Record<string, string | undefined>; json?: unknown }): Promise<ZpodApiResult> {
+  async request(
+    method: string,
+    path: string,
+    opts?: { query?: Record<string, string | undefined>; json?: unknown; idempotencyKey?: string },
+  ): Promise<ZpodApiResult> {
     const url = new URL(joinUrl(this.baseUrl, path));
     for (const [k, v] of Object.entries(opts?.query ?? {})) {
       if (v) url.searchParams.set(k, v);
@@ -45,6 +49,7 @@ export class ZpodApiClient {
       authorization: `Bearer ${this.token}`,
       accept: "application/json",
     };
+    if (opts?.idempotencyKey) headers["idempotency-key"] = opts.idempotencyKey;
     let body: string | undefined;
     if (opts?.json !== undefined) {
       headers["content-type"] = "application/json";
@@ -105,6 +110,7 @@ export function createBody(args: Record<string, unknown>) {
   if (publishedAt) body.publishedAt = publishedAt;
   const generation = str(pick(args, "transcript_generation", "transcriptGeneration"));
   if (generation) body.transcriptGeneration = generation;
+  if (Array.isArray(args.soundbites) || args.soundbites === null) body.soundbites = args.soundbites;
   return body;
 }
 
