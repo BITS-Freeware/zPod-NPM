@@ -20,6 +20,97 @@ const idSchema = (name: string, description: string) => ({
   properties: { [name]: { type: "string", description } },
 });
 
+/**
+ * Supporter tier fields shared by create_tier and update_tier. The limits match zPod's API, which
+ * refuses anything outside them.
+ */
+export const TIER_FIELDS = {
+  description: { type: "string", maxLength: 500 },
+  benefits: { type: "array", items: { type: "string", maxLength: 80 }, maxItems: 15 },
+  visibility: { type: "string", enum: ["public", "hidden"], description: "hidden: not listed on the Support page; opens only by the tier link." },
+  unlocks_feed: {
+    type: "boolean",
+    description: "Supporters get the Supporter Feed. Needs Personal Feeds on the show. Once anyone buys the tier it can be turned off (existing Supporters keep their feed until they cancel) but not turned on.",
+  },
+  trial_days: { type: "integer", minimum: 0, maximum: 30 },
+  welcome_message: { type: "string", maxLength: 500, description: "Shown on the thank-you page after Checkout. Anyone with that link can read it." },
+  welcome_page: { type: "string", description: "A path on the show's site, such as /p/welcome, to send new Supporters to after Checkout." },
+} as const;
+
+const tierIdSchema = () => ({
+  type: "object",
+  required: ["show_id", "tier_id"],
+  additionalProperties: false,
+  properties: { show_id: { type: "string" }, tier_id: { type: "string" } },
+});
+
+/** Show-level Value 4 Value (podcast:value). Episode-level value is not supported. */
+const VALUE_SCHEMA = {
+  type: ["object", "null"],
+  description:
+    "Value 4 Value block for the show feed (podcast:value). Replaces the whole block. null, or no recipients, removes it from the feed.",
+  additionalProperties: false,
+  properties: {
+    type: { type: "string", description: "Default lightning." },
+    method: { type: "string", description: "Default keysend." },
+    suggested: { type: "string", description: "Optional decimal, such as 0.00000005000 (BTC for Lightning)." },
+    recipients: {
+      type: "array",
+      maxItems: 24,
+      items: {
+        type: "object",
+        required: ["name", "type", "address", "split"],
+        additionalProperties: false,
+        properties: {
+          name: { type: "string" },
+          type: { type: "string", enum: ["node", "lnaddress"] },
+          address: { type: "string", description: "66-character node public key, or name@example.com for lnaddress." },
+          split: { type: "integer", minimum: 1, description: "Shares, a whole number of 1 or more." },
+          custom_key: { type: "string" },
+          custom_value: { type: "string" },
+          fee: { type: "boolean" },
+        },
+      },
+    },
+  },
+};
+
+/** MCP snake_case value block to the API's camelCase body. */
+function valueBody(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value ?? null;
+  const v = value as Record<string, unknown>;
+  const recipients = Array.isArray(v.recipients)
+    ? v.recipients.map((r) => {
+        if (!r || typeof r !== "object") return r;
+        const { custom_key, custom_value, ...rest } = r as Record<string, unknown>;
+        return {
+          ...rest,
+          ...(custom_key !== undefined ? { customKey: custom_key } : {}),
+          ...(custom_value !== undefined ? { customValue: custom_value } : {}),
+        };
+      })
+    : v.recipients;
+  return { ...v, recipients };
+}
+
+/** Podcasting 2.0 podcast:soundbite rows. The episode holds one today; [] clears it. */
+const SOUNDBITES_SCHEMA = {
+  type: "array",
+  maxItems: 1,
+  description:
+    "Podcasting 2.0 soundbite: a short clip apps can play as a preview. startTime and duration in seconds (duration above zero; 15 to 120 is typical); it must fit inside the episode. [] clears it.",
+  items: {
+    type: "object",
+    required: ["startTime", "duration"],
+    additionalProperties: false,
+    properties: {
+      startTime: { type: "number", minimum: 0 },
+      duration: { type: "number", exclusiveMinimum: 0 },
+      title: { type: "string" },
+    },
+  },
+};
+
 export const MCP_TOOLS: McpTool[] = [
   {
     name: "whoami",
@@ -34,7 +125,7 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "get_show",
-    description: "Get one show plus its canonical feed URL.",
+    description: "Get one show plus its canonical feed URL and its Value 4 Value block (value, null when the feed has none).",
     inputSchema: idSchema("show_id", "Show id"),
   },
   {
@@ -93,6 +184,7 @@ export const MCP_TOOLS: McpTool[] = [
         owner_email: { type: "string" },
         category: { type: "string" },
         subcategory: { type: "string" },
+        value: VALUE_SCHEMA,
       },
     },
   },
@@ -127,6 +219,105 @@ export const MCP_TOOLS: McpTool[] = [
     name: "check_custom_domain",
     description: "Check Hostname: re-check DNS for the saved custom domain and attach it once it points at zPod. Requires token domains:write scope.",
     inputSchema: idSchema("show_id", "Show id"),
+  },
+  {
+    name: "list_tiers",
+    description:
+      "A show's Supporter tiers in order, with prices, status, visibility, tier link and active Supporter count, plus the show's Support intervals, the studio's price-change policy and any price moves in progress. Never includes a Supporter's email. Requires token tiers:read scope.",
+    inputSchema: idSchema("show_id", "Show id"),
+  },
+  {
+    name: "get_tier",
+    description: "One Supporter tier with its prices. Requires token tiers:read scope.",
+    inputSchema: tierIdSchema(),
+  },
+  {
+    name: "create_tier",
+    description:
+      "Create a Supporter tier with a monthly price, a yearly price, or both, in USD. Needs the studio owner's token and tiers:write scope. Pass idempotency_key so a retry returns the same tier instead of making a second one.",
+    inputSchema: {
+      type: "object",
+      required: ["show_id", "name"],
+      additionalProperties: false,
+      properties: {
+        show_id: { type: "string" },
+        name: { type: "string", maxLength: 80 },
+        monthly_amount: { type: "number", description: "USD per month, for example 5 or 4.99." },
+        yearly_amount: { type: "number", description: "USD per year." },
+        ...TIER_FIELDS,
+        idempotency_key: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "update_tier",
+    description:
+      "Change a tier's name, description, benefits, visibility, free trial, welcome message or welcome page. Only the fields passed change; prices change with change_tier_price. Needs the studio owner's token and tiers:write scope.",
+    inputSchema: {
+      type: "object",
+      required: ["show_id", "tier_id"],
+      additionalProperties: false,
+      properties: { show_id: { type: "string" }, tier_id: { type: "string" }, name: { type: "string", maxLength: 80 }, ...TIER_FIELDS },
+    },
+  },
+  {
+    name: "change_tier_price",
+    description:
+      "Set a tier's price for one interval. The studio's price-change policy applies: keep leaves current Supporters on their price; move_at_renewal moves them at their next renewal, and the reply counts how many were queued and skipped. Needs the studio owner's token and tiers:write scope.",
+    inputSchema: {
+      type: "object",
+      required: ["show_id", "tier_id", "interval", "amount"],
+      additionalProperties: false,
+      properties: {
+        show_id: { type: "string" },
+        tier_id: { type: "string" },
+        interval: { type: "string", enum: ["month", "year"] },
+        amount: { type: "number", description: "USD, for example 7 or 69.99." },
+        idempotency_key: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "archive_tier",
+    description: "Take a tier off the Support page and Checkout. Its Supporters keep their Subscriptions. Needs the studio owner's token and tiers:write scope.",
+    inputSchema: tierIdSchema(),
+  },
+  {
+    name: "unarchive_tier",
+    description: "Put an archived tier back on sale. Needs the studio owner's token and tiers:write scope.",
+    inputSchema: tierIdSchema(),
+  },
+  {
+    name: "delete_tier",
+    description: "Delete a tier no one ever bought; a tier with Supporters can only be archived. Needs the studio owner's token and tiers:write scope.",
+    inputSchema: tierIdSchema(),
+  },
+  {
+    name: "reorder_tiers",
+    description:
+      "Put tiers in a new order: the tier_ids given come first, in that order, and any left out follow in their current order. Needs the studio owner's token and tiers:write scope.",
+    inputSchema: {
+      type: "object",
+      required: ["show_id", "tier_ids"],
+      additionalProperties: false,
+      properties: { show_id: { type: "string" }, tier_ids: { type: "array", items: { type: "string" }, minItems: 1 } },
+    },
+  },
+  {
+    name: "update_support_settings",
+    description:
+      "Set which intervals the show's Support page offers (monthly, yearly or both), the one shown first, and the price-change policy. The policy applies to the whole studio, every show in it: keep leaves current Supporters on their price when a tier price changes; move_at_renewal moves them at their next renewal. Only the fields passed change; a default that is not offered is refused. Needs the studio owner's token and tiers:write scope.",
+    inputSchema: {
+      type: "object",
+      required: ["show_id"],
+      additionalProperties: false,
+      properties: {
+        show_id: { type: "string" },
+        intervals: { type: "array", items: { type: "string", enum: ["month", "year"] }, minItems: 1, maxItems: 2, uniqueItems: true },
+        default_interval: { type: "string", enum: ["month", "year"], description: "Must be one of the offered intervals." },
+        price_change_policy: { type: "string", enum: ["keep", "move_at_renewal"], description: "Studio-wide: applies to every show in the studio." },
+      },
+    },
   },
   {
     name: "list_directory_links",
@@ -205,6 +396,28 @@ export const MCP_TOOLS: McpTool[] = [
     inputSchema: idSchema("episode_id", "Episode id"),
   },
   {
+    name: "get_transcript",
+    description:
+      "An episode's transcript as text, to draft show notes, a title, chapters, or a soundbite from what was said. format timed (default) gives paragraphs that each start with a [m:ss] or [h:mm:ss] time, from the WebVTT transcript, with real speaker names kept (generated labels such as Speaker 2 are left out); text gives the plain transcript. Falls back to the other file when the episode has only one. Long transcripts come in pages of whole paragraphs: call again with offset set to nextOffset until it is null. Save what you draft with update_episode (title, description, soundbites) or set_chapters; nothing here publishes. Requires token episodes:read scope.",
+    inputSchema: {
+      type: "object",
+      required: ["episode_id"],
+      additionalProperties: false,
+      properties: {
+        episode_id: { type: "string" },
+        format: { type: "string", enum: ["timed", "text"], description: "timed (default): paragraphs with start times. text: the plain transcript." },
+        offset: { type: "integer", minimum: 0, description: "Character position to start from: 0, or nextOffset from the previous page." },
+        limit: { type: "integer", minimum: 1000, maximum: 200000, description: "Most characters in one page. Default 50000." },
+      },
+    },
+  },
+  {
+    name: "get_chapters",
+    description:
+      "An episode's chapters as Podcasting 2.0 chapters JSON (chapters: startTime in seconds, title, optional url and img), or not_found when it has none. Edit them and save the whole list with set_chapters. Requires token episodes:read scope.",
+    inputSchema: idSchema("episode_id", "Episode id"),
+  },
+  {
     name: "create_episode",
     description: "Create a draft episode. Never auto-publishes. Title required.",
     inputSchema: {
@@ -227,12 +440,14 @@ export const MCP_TOOLS: McpTool[] = [
           description:
             "Per-episode override. Only shows set to disabled_per_episode or enabled_per_episode take one; show clears it.",
         },
+        soundbites: SOUNDBITES_SCHEMA,
       },
     },
   },
   {
     name: "update_episode",
-    description: "Patch draft or scheduled episode metadata. 409 if the episode is published.",
+    description:
+      "Patch episode metadata; send only the fields to change. On a published or unlisted episode the token also needs the publish scope, published_at must stay as it is (409 published_date_locked), and the GUID and audio never change; a published episode's feed refreshes.",
     inputSchema: {
       type: "object",
       required: ["episode_id"],
@@ -253,12 +468,14 @@ export const MCP_TOOLS: McpTool[] = [
           description:
             "Per-episode override. Only shows set to disabled_per_episode or enabled_per_episode take one; show clears it.",
         },
+        soundbites: SOUNDBITES_SCHEMA,
       },
     },
   },
   {
     name: "get_upload_url",
-    description: "Presign an audio PUT URL. Put the file bytes yourself. Never pass base64 audio through this tool.",
+    description:
+      "Presign an audio PUT URL. The file must be MP3, or AAC in M4A or MP4; commit refuses anything else. PUT with the returned headers. Never pass base64 audio through this tool.",
     inputSchema: {
       type: "object",
       required: ["episode_id", "byte_size"],
@@ -382,7 +599,8 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "publish_episode",
-    description: "Publish now, or schedule when published_at is set. Requires token publish scope; otherwise returns insufficient_scope.",
+    description:
+      "Publish now, or schedule when published_at is set. Safe to retry after a timeout: an episode that is already published comes back unchanged with alreadyPublished: true. Requires token publish scope; otherwise returns insufficient_scope.",
     inputSchema: {
       type: "object",
       required: ["episode_id"],
@@ -422,6 +640,139 @@ export const MCP_TOOLS: McpTool[] = [
       },
     },
   },
+  {
+    name: "delete_episode",
+    description:
+      "Delete an episode. Needs the show owner's token, token episodes:write scope, and confirm: true on every call. It takes two calls with a wait between, as in Studio: the first (confirm_name: the episode's exact title or slug; confirm_phrase: Delete for a published episode) emails the owner a one-time link that becomes active in 2 hours; after that, call again with confirm_token from the link and the same confirm_name and confirm_phrase. A never-published import draft deletes in one call with step: import_draft. An episode Supporters have had in their feeds is refused unless confirm_supporter_history is true. Audio and files are removed, its public pages answer 410, and its GUID is never given to another episode.",
+    inputSchema: {
+      type: "object",
+      required: ["episode_id", "confirm"],
+      additionalProperties: false,
+      properties: {
+        episode_id: { type: "string" },
+        confirm: { type: "boolean", const: true, description: "Must be true. A delete cannot be undone." },
+        confirm_name: { type: "string", description: "The episode's exact title or slug." },
+        confirm_phrase: { type: "string", description: "Delete (for a published episode)." },
+        confirm_token: { type: "string", description: "The token from the emailed link, for the second call." },
+        step: { type: "string", enum: ["challenge", "confirm", "import_draft"], description: "Default challenge, or confirm when confirm_token is sent." },
+        confirm_supporter_history: { type: "boolean", description: "Delete even though Supporters have had this episode in their feeds." },
+      },
+    },
+  },
+  {
+    name: "get_show_stats",
+    description:
+      "A show's download statistics for a range of UTC days: total downloads, a daily series (downloads and unique listeners, one listener per episode per day), downloads per episode, podcast apps, device classes (phone, tablet, desktop, smart_speaker, watch, car, web, unknown) and countries, and reach (listener-days over the last 30 days: each listener counts once for each UTC day they listened; null until zPod has one). Default range is the last 30 days; at most 366. Requires token stats:read scope.",
+    inputSchema: {
+      type: "object",
+      required: ["show_id"],
+      additionalProperties: false,
+      properties: {
+        show_id: { type: "string" },
+        from: { type: "string", description: "First UTC day, YYYY-MM-DD." },
+        to: { type: "string", description: "Last UTC day, YYYY-MM-DD. Default today." },
+        days: { type: "integer", minimum: 1, maximum: 366, description: "Instead of from: this many days ending at to." },
+      },
+    },
+  },
+  {
+    name: "get_episode_stats",
+    description:
+      "One episode's download statistics for a range of UTC days: total downloads, a daily series, podcast apps, device classes and countries, plus launch: its first 1, 7, and 30 days beside the show's usual figure (as in get_episode_launches). Default range is the last 30 days. Requires token stats:read scope.",
+    inputSchema: {
+      type: "object",
+      required: ["episode_id"],
+      additionalProperties: false,
+      properties: {
+        episode_id: { type: "string" },
+        from: { type: "string", description: "First UTC day, YYYY-MM-DD." },
+        to: { type: "string", description: "Last UTC day, YYYY-MM-DD. Default today." },
+        days: { type: "integer", minimum: 1, maximum: 366 },
+      },
+    },
+  },
+  {
+    name: "get_episode_launches",
+    description:
+      "How a show's newest released episodes did in their first 1, 7, and 30 days beside the show's usual figure, newest first. Days are UTC days; day 1 is the release day. usual: for each window, the median of the show's 10 most recent episodes of the same audience (public or supporter) whose window has ended (null with fewer than 3). Each episode's windows give downloads so far, complete, and compared: the days compared (the whole window, or the days ended so far), its downloads, the usual figure for the same days, and changePercent. excluded says why an episode has no comparison (trailer, no_audio, before_counting, not_released). Requires token stats:read scope.",
+    inputSchema: {
+      type: "object",
+      required: ["show_id"],
+      additionalProperties: false,
+      properties: {
+        show_id: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Episodes to return, newest first. Default 20." },
+      },
+    },
+  },
+  {
+    name: "preview_import",
+    description:
+      "Read another host's public podcast RSS feed and say what an import would do, without importing: the show it would go into (new or existing), item count, archive completeness, storage estimate, items whose GUID is already in another show, and warnings. Requires token import:write scope.",
+    inputSchema: {
+      type: "object",
+      required: ["source_url"],
+      additionalProperties: false,
+      properties: {
+        source_url: { type: "string", description: "The source feed URL." },
+        show_id: { type: "string", description: "Import into this existing show. Required for a token with a show filter." },
+        studio_id: { type: "string", description: "Required when the account belongs to more than one studio and show_id is not given." },
+        full_backlog: { type: "boolean", description: "Follow the feed's paging links for older items." },
+      },
+    },
+  },
+  {
+    name: "start_import",
+    description:
+      "Import a podcast from its public RSS feed, as Studio's Start Import does: a new show (plan show limits apply) or an existing one, GUIDs kept from the source, audio copied in the background. A podcast:locked feed needs confirm_locked; an incomplete archive needs confirm_incomplete. Poll get_import for progress. Pass idempotency_key so a retry does not start twice. Requires token import:write scope.",
+    inputSchema: {
+      type: "object",
+      required: ["source_url"],
+      additionalProperties: false,
+      properties: {
+        source_url: { type: "string" },
+        show_id: { type: "string" },
+        studio_id: { type: "string" },
+        full_backlog: { type: "boolean" },
+        confirm_locked: { type: "boolean", description: "You own this podcast:locked feed." },
+        confirm_incomplete: { type: "boolean", description: "Import even though the archive looks incomplete (when the preview says it can be overridden)." },
+        skip_same_guid: { type: "boolean", description: "Default true: skip items whose GUID is already in another show of the studio." },
+        enrich_thin_notes: { type: "boolean", description: "Default false: load the item's web page when its show notes are thin (one page load per item on the source site)." },
+        archive_no_audio: { type: "boolean", description: "Default true: keep items without usable audio as archive drafts." },
+        notify_directories: { type: "boolean", description: "Default true. false finishes without pinging podcast directories (a staging import)." },
+        idempotency_key: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "list_imports",
+    description: "Imports this token can see, newest first, with status and counts. Requires token import:write scope.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: { studio_id: { type: "string", description: "Only this studio's imports." } },
+    },
+  },
+  {
+    name: "get_import",
+    description: "One import's status and counts, items by status, and up to 100 failed items with their errors. Requires token import:write scope.",
+    inputSchema: idSchema("import_id", "Import id"),
+  },
+  {
+    name: "cancel_import",
+    description: "Cancel an import. Items already copied stay. Needs a show role that can edit the show and token import:write scope.",
+    inputSchema: idSchema("import_id", "Import id"),
+  },
+  {
+    name: "retry_import",
+    description: "Queue an import's failed items again. Needs a show role that can edit the show and token import:write scope.",
+    inputSchema: idSchema("import_id", "Import id"),
+  },
+  {
+    name: "resume_import",
+    description: "Resume a stalled or stuck import: lost copies and unfinished preparation are sent again. Needs a show role that can edit the show and token import:write scope.",
+    inputSchema: idSchema("import_id", "Import id"),
+  },
 ];
 
 export function mcpToolResult(result: ZpodApiResult) {
@@ -430,6 +781,23 @@ export function mcpToolResult(result: ZpodApiResult) {
   return {
     content: [{ type: "text" as const, text: isError ? formatApiError(result) : text }],
     isError,
+  };
+}
+
+/**
+ * get_transcript: the paging facts as JSON, then the transcript itself as plain text, so the model
+ * reads the words rather than an escaped JSON string.
+ */
+function transcriptToolResult(result: ZpodApiResult) {
+  const body = result.body as { text?: unknown } | null;
+  if (!result.ok || !body || typeof body !== "object" || typeof body.text !== "string") return mcpToolResult(result);
+  const { text, ...facts } = body as Record<string, unknown> & { text: string };
+  return {
+    content: [
+      { type: "text" as const, text: JSON.stringify(facts, null, 2) },
+      { type: "text" as const, text },
+    ],
+    isError: false,
   };
 }
 
@@ -460,6 +828,66 @@ function showBody(args: Record<string, unknown>) {
     owner_email: "ownerEmail",
     category: "category",
     subcategory: "subcategory",
+  };
+  const body: Record<string, unknown> = {};
+  for (const [from, to] of Object.entries(map)) if (args[from] !== undefined) body[to] = args[from];
+  if (args.value !== undefined) body.value = valueBody(args.value);
+  return body;
+}
+
+/** MCP snake_case tier fields to the API body. Only fields that were passed are sent. */
+function mcpTierBody(args: Record<string, unknown>) {
+  const map: Record<string, string> = {
+    name: "name",
+    description: "description",
+    benefits: "benefits",
+    visibility: "visibility",
+    unlocks_feed: "unlocksFeed",
+    trial_days: "trialDays",
+    welcome_message: "welcomeMessage",
+    welcome_page: "welcomePath",
+    monthly_amount: "monthlyAmount",
+    yearly_amount: "yearlyAmount",
+  };
+  const body: Record<string, unknown> = {};
+  for (const [from, to] of Object.entries(map)) if (args[from] !== undefined) body[to] = args[from];
+  return body;
+}
+
+type McpTierIds = { show: string; tier: string } | { missing: string };
+
+/** show_id and tier_id, URL-encoded, or the first one missing. */
+function mcpTierIds(args: Record<string, unknown>): McpTierIds {
+  const showId = showIdOf(args);
+  if (!showId) return { missing: "show_id" };
+  const tierId = typeof args.tier_id === "string" ? args.tier_id.trim() : "";
+  if (!tierId) return { missing: "tier_id" };
+  return { show: encodeURIComponent(showId), tier: encodeURIComponent(tierId) };
+}
+
+function mcpIdempotencyKey(args: Record<string, unknown>): string | undefined {
+  return typeof args.idempotency_key === "string" && args.idempotency_key.trim() ? args.idempotency_key.trim() : undefined;
+}
+
+/** from, to and days for the stats tools, as query strings. */
+function statsQuery(args: Record<string, unknown>) {
+  const str = (v: unknown) => (v == null || v === "" ? undefined : String(v));
+  return { from: str(args.from), to: str(args.to), days: str(args.days) };
+}
+
+/** MCP snake_case import fields to the API body. Only fields that were passed are sent. */
+function importBody(args: Record<string, unknown>) {
+  const map: Record<string, string> = {
+    source_url: "sourceUrl",
+    show_id: "showId",
+    studio_id: "studioId",
+    full_backlog: "fullBacklog",
+    confirm_locked: "confirmLocked",
+    confirm_incomplete: "confirmIncomplete",
+    skip_same_guid: "skipSameGuid",
+    enrich_thin_notes: "importEnrichLink",
+    archive_no_audio: "archiveNoAudio",
+    notify_directories: "fanout",
   };
   const body: Record<string, unknown> = {};
   for (const [from, to] of Object.entries(map)) if (args[from] !== undefined) body[to] = args[from];
@@ -517,6 +945,72 @@ export async function callMcpTool(name: string, rawArgs: unknown, client: ZpodAp
       const showId = showIdOf(args);
       if (!showId) return missing("show_id");
       return mcpToolResult(await client.request("POST", `/api/v1/shows/${encodeURIComponent(showId)}/custom-domain/check`));
+    }
+    case "list_tiers": {
+      const showId = showIdOf(args);
+      if (!showId) return missing("show_id");
+      return mcpToolResult(await client.request("GET", `/api/v1/shows/${encodeURIComponent(showId)}/tiers`));
+    }
+    case "get_tier": {
+      const ids = mcpTierIds(args);
+      if ("missing" in ids) return missing(ids.missing);
+      return mcpToolResult(await client.request("GET", `/api/v1/shows/${ids.show}/tiers/${ids.tier}`));
+    }
+    case "create_tier": {
+      const showId = showIdOf(args);
+      if (!showId) return missing("show_id");
+      if (typeof args.name !== "string" || !args.name.trim()) return missing("name");
+      return mcpToolResult(
+        await client.request("POST", `/api/v1/shows/${encodeURIComponent(showId)}/tiers`, { json: mcpTierBody(args), idempotencyKey: mcpIdempotencyKey(args) }),
+      );
+    }
+    case "update_tier": {
+      const ids = mcpTierIds(args);
+      if ("missing" in ids) return missing(ids.missing);
+      return mcpToolResult(await client.request("PATCH", `/api/v1/shows/${ids.show}/tiers/${ids.tier}`, { json: mcpTierBody(args) }));
+    }
+    case "change_tier_price": {
+      const ids = mcpTierIds(args);
+      if ("missing" in ids) return missing(ids.missing);
+      if (args.interval !== "month" && args.interval !== "year") return missing("interval (month or year)");
+      if (args.amount === undefined || args.amount === null || args.amount === "") return missing("amount");
+      return mcpToolResult(
+        await client.request("POST", `/api/v1/shows/${ids.show}/tiers/${ids.tier}/price`, {
+          json: { interval: args.interval, amount: String(args.amount) },
+          idempotencyKey: mcpIdempotencyKey(args),
+        }),
+      );
+    }
+    case "archive_tier": {
+      const ids = mcpTierIds(args);
+      if ("missing" in ids) return missing(ids.missing);
+      return mcpToolResult(await client.request("POST", `/api/v1/shows/${ids.show}/tiers/${ids.tier}/archive`));
+    }
+    case "unarchive_tier": {
+      const ids = mcpTierIds(args);
+      if ("missing" in ids) return missing(ids.missing);
+      return mcpToolResult(await client.request("POST", `/api/v1/shows/${ids.show}/tiers/${ids.tier}/unarchive`));
+    }
+    case "delete_tier": {
+      const ids = mcpTierIds(args);
+      if ("missing" in ids) return missing(ids.missing);
+      return mcpToolResult(await client.request("DELETE", `/api/v1/shows/${ids.show}/tiers/${ids.tier}`));
+    }
+    case "reorder_tiers": {
+      const showId = showIdOf(args);
+      if (!showId) return missing("show_id");
+      if (!Array.isArray(args.tier_ids) || !args.tier_ids.length) return missing("tier_ids");
+      return mcpToolResult(await client.request("PUT", `/api/v1/shows/${encodeURIComponent(showId)}/tiers/order`, { json: { tierIds: args.tier_ids.map(String) } }));
+    }
+    case "update_support_settings": {
+      const showId = showIdOf(args);
+      if (!showId) return missing("show_id");
+      const json: Record<string, unknown> = {};
+      if (args.intervals !== undefined) json.supportIntervals = args.intervals;
+      if (args.default_interval !== undefined) json.supportDefaultInterval = args.default_interval;
+      if (args.price_change_policy !== undefined) json.priceChangePolicy = args.price_change_policy;
+      if (!Object.keys(json).length) return missing("intervals, default_interval or price_change_policy");
+      return mcpToolResult(await client.request("PATCH", `/api/v1/shows/${encodeURIComponent(showId)}/support-settings`, { json }));
     }
     case "list_directory_links": {
       const showId = showIdOf(args);
@@ -603,6 +1097,20 @@ export async function callMcpTool(name: string, rawArgs: unknown, client: ZpodAp
       const episodeId = episodeIdOf(args);
       if (!episodeId) return missing("episode_id");
       return mcpToolResult(await client.request("GET", `/api/v1/episodes/${encodeURIComponent(episodeId)}`));
+    }
+    case "get_transcript": {
+      const episodeId = episodeIdOf(args);
+      if (!episodeId) return missing("episode_id");
+      const str = (v: unknown) => (v == null || v === "" ? undefined : String(v));
+      const result = await client.request("GET", `/api/v1/episodes/${encodeURIComponent(episodeId)}/transcript`, {
+        query: { format: str(args.format), offset: str(args.offset), limit: str(args.limit) },
+      });
+      return transcriptToolResult(result);
+    }
+    case "get_chapters": {
+      const episodeId = episodeIdOf(args);
+      if (!episodeId) return missing("episode_id");
+      return mcpToolResult(await client.request("GET", `/api/v1/episodes/${encodeURIComponent(episodeId)}/chapters`));
     }
     case "create_episode": {
       const showId = showIdOf(args);
@@ -705,6 +1213,60 @@ export async function callMcpTool(name: string, rawArgs: unknown, client: ZpodAp
       const episodeId = episodeIdOf(args);
       if (!episodeId) return missing("episode_id");
       return mcpToolResult(await client.request("POST", `/api/v1/episodes/${encodeURIComponent(episodeId)}/unpublish`));
+    }
+    case "delete_episode": {
+      const episodeId = episodeIdOf(args);
+      if (!episodeId) return missing("episode_id");
+      if (args.confirm !== true) return missing("confirm (true)");
+      const json: Record<string, unknown> = { confirm: true };
+      const map: Record<string, string> = {
+        confirm_name: "confirmName",
+        confirm_phrase: "confirmPhrase",
+        confirm_token: "confirmToken",
+        step: "step",
+        confirm_supporter_history: "confirmSupporterHistory",
+      };
+      for (const [from, to] of Object.entries(map)) if (args[from] !== undefined) json[to] = args[from];
+      return mcpToolResult(await client.request("POST", `/api/v1/episodes/${encodeURIComponent(episodeId)}/delete`, { json }));
+    }
+    case "get_show_stats": {
+      const showId = showIdOf(args);
+      if (!showId) return missing("show_id");
+      return mcpToolResult(await client.request("GET", `/api/v1/shows/${encodeURIComponent(showId)}/stats`, { query: statsQuery(args) }));
+    }
+    case "get_episode_stats": {
+      const episodeId = episodeIdOf(args);
+      if (!episodeId) return missing("episode_id");
+      return mcpToolResult(await client.request("GET", `/api/v1/episodes/${encodeURIComponent(episodeId)}/stats`, { query: statsQuery(args) }));
+    }
+    case "get_episode_launches": {
+      const showId = showIdOf(args);
+      if (!showId) return missing("show_id");
+      const query: Record<string, string> = {};
+      if (args.limit !== undefined && args.limit !== null) query.limit = String(args.limit);
+      return mcpToolResult(await client.request("GET", `/api/v1/shows/${encodeURIComponent(showId)}/launches`, { query }));
+    }
+    case "preview_import": {
+      if (typeof args.source_url !== "string" || !args.source_url.trim()) return missing("source_url");
+      return mcpToolResult(await client.request("POST", "/api/v1/imports/preview", { json: importBody(args) }));
+    }
+    case "start_import": {
+      if (typeof args.source_url !== "string" || !args.source_url.trim()) return missing("source_url");
+      return mcpToolResult(await client.request("POST", "/api/v1/imports", { json: importBody(args), idempotencyKey: mcpIdempotencyKey(args) }));
+    }
+    case "list_imports": {
+      const studioId = typeof args.studio_id === "string" && args.studio_id.trim() ? args.studio_id.trim() : undefined;
+      return mcpToolResult(await client.request("GET", "/api/v1/imports", { query: { studioId } }));
+    }
+    case "get_import":
+    case "cancel_import":
+    case "retry_import":
+    case "resume_import": {
+      const importId = typeof args.import_id === "string" ? args.import_id.trim() : "";
+      if (!importId) return missing("import_id");
+      const path = `/api/v1/imports/${encodeURIComponent(importId)}`;
+      if (name === "get_import") return mcpToolResult(await client.request("GET", path));
+      return mcpToolResult(await client.request("POST", `${path}/${name.replace(/_import$/, "")}`));
     }
     default:
       return mcpToolResult({ ok: false, status: 404, body: { error: "unknown_tool", message: `Unknown tool: ${name}` } });

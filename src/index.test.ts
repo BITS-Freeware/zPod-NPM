@@ -37,6 +37,16 @@ describe("zpod mcp", () => {
       "get_custom_domain",
       "set_custom_domain",
       "check_custom_domain",
+      "list_tiers",
+      "get_tier",
+      "create_tier",
+      "update_tier",
+      "change_tier_price",
+      "archive_tier",
+      "unarchive_tier",
+      "delete_tier",
+      "reorder_tiers",
+      "update_support_settings",
       "list_directory_links",
       "parse_directory_link",
       "find_directory_listings",
@@ -44,6 +54,8 @@ describe("zpod mcp", () => {
       "set_directory_link",
       "list_episodes",
       "get_episode",
+      "get_transcript",
+      "get_chapters",
       "create_episode",
       "update_episode",
       "get_upload_url",
@@ -59,8 +71,21 @@ describe("zpod mcp", () => {
       "unpublish_episode",
       "list_archive_candidates",
       "publish_as_archive",
+      // Owner token, confirm: true, and Studio's emailed two-hour wait.
+      "delete_episode",
+      "get_show_stats",
+      "get_episode_stats",
+      "get_episode_launches",
+      "preview_import",
+      "start_import",
+      "list_imports",
+      "get_import",
+      "cancel_import",
+      "retry_import",
+      "resume_import",
     ]);
-    expect(names).not.toContain("delete_episode");
+    // zPod's staff-only 404 tools are not part of this package.
+    expect(names.some((n) => n.includes("404"))).toBe(false);
     expect(names).not.toContain("delete_show");
     expect(names).not.toContain("remove_custom_domain");
     for (const tool of MCP_TOOLS) {
@@ -102,6 +127,210 @@ describe("zpod mcp", () => {
     expect(calls.length).toBe(before);
     await callMcpTool("check_custom_domain", { show_id: "s1" }, client);
     expect(calls.at(-1)).toMatchObject({ method: "POST", url: "https://zpod.cc/api/v1/shows/s1/custom-domain/check" });
+  });
+
+  it("wraps the Supporter tier routes with typed inputs and Idempotency-Key", async () => {
+    const calls: Array<{ method: string; url: string; body?: string; key?: string }> = [];
+    const client = new ZpodApiClient({
+      token: "zpod_live_test",
+      baseUrl: "https://zpod.cc",
+      fetchImpl: mockFetch((url, init) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        calls.push({ method: String(init?.method || "GET"), url, body: typeof init?.body === "string" ? init.body : undefined, key: headers["idempotency-key"] });
+        return { status: 200, body: { ok: true } };
+      }),
+    });
+    const base = "https://zpod.cc/api/v1/shows/s1/tiers";
+    await callMcpTool("list_tiers", { show_id: "s1" }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "GET", url: base });
+    await callMcpTool("create_tier", { show_id: "s1", name: "Backstage", monthly_amount: 15, visibility: "hidden", trial_days: 7, welcome_page: "/p/welcome", idempotency_key: "k1" }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "POST", url: base, key: "k1" });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ name: "Backstage", monthlyAmount: 15, visibility: "hidden", trialDays: 7, welcomePath: "/p/welcome" });
+    await callMcpTool("update_tier", { show_id: "s1", tier_id: "t1", description: "Inner circle" }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "PATCH", url: `${base}/t1` });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ description: "Inner circle" });
+    await callMcpTool("change_tier_price", { show_id: "s1", tier_id: "t1", interval: "month", amount: 20, idempotency_key: "k2" }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "POST", url: `${base}/t1/price`, key: "k2" });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ interval: "month", amount: "20" });
+    for (const [tool, method, tail] of [["get_tier", "GET", ""], ["archive_tier", "POST", "/archive"], ["unarchive_tier", "POST", "/unarchive"], ["delete_tier", "DELETE", ""]] as const) {
+      await callMcpTool(tool, { show_id: "s1", tier_id: "t1" }, client);
+      expect(calls.at(-1)).toMatchObject({ method, url: `${base}/t1${tail}` });
+    }
+    await callMcpTool("reorder_tiers", { show_id: "s1", tier_ids: ["t2", "t1"] }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "PUT", url: `${base}/order` });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ tierIds: ["t2", "t1"] });
+    const before = calls.length;
+    expect((await callMcpTool("create_tier", { show_id: "s1" }, client)).isError).toBe(true);
+    expect((await callMcpTool("change_tier_price", { show_id: "s1", tier_id: "t1", interval: "week", amount: 5 }, client)).isError).toBe(true);
+    expect((await callMcpTool("archive_tier", { show_id: "s1" }, client)).isError).toBe(true);
+    expect(calls.length).toBe(before);
+    const create = MCP_TOOLS.find((t) => t.name === "create_tier")!.inputSchema as { properties: Record<string, { type?: string; enum?: string[] }> };
+    expect(create.properties.visibility?.enum).toEqual(["public", "hidden"]);
+    expect(create.properties.monthly_amount?.type).toBe("number");
+    expect(create.properties).toMatchObject({ trial_days: { maximum: 30 }, description: { maxLength: 500 }, welcome_message: { maxLength: 500 }, benefits: { maxItems: 15, items: { maxLength: 80 } } });
+  });
+
+  it("sets the Support intervals, default and studio-wide policy through support-settings, sending only what was passed", async () => {
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const client = new ZpodApiClient({
+      token: "zpod_live_test",
+      baseUrl: "https://zpod.cc",
+      fetchImpl: mockFetch((url, init) => {
+        calls.push({ method: String(init?.method || "GET"), url, body: typeof init?.body === "string" ? init.body : undefined });
+        return { status: 200, body: { ok: true } };
+      }),
+    });
+    await callMcpTool("update_support_settings", { show_id: "s1", intervals: ["month", "year"], default_interval: "month", price_change_policy: "keep" }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "PATCH", url: "https://zpod.cc/api/v1/shows/s1/support-settings" });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ supportIntervals: ["month", "year"], supportDefaultInterval: "month", priceChangePolicy: "keep" });
+    await callMcpTool("update_support_settings", { show_id: "s1", price_change_policy: "move_at_renewal" }, client);
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ priceChangePolicy: "move_at_renewal" });
+    const before = calls.length;
+    expect((await callMcpTool("update_support_settings", { show_id: "s1" }, client)).isError).toBe(true);
+    expect((await callMcpTool("update_support_settings", {}, client)).isError).toBe(true);
+    expect(calls.length).toBe(before);
+    const tool = MCP_TOOLS.find((t) => t.name === "update_support_settings")!;
+    expect(tool.description).toContain("whole studio");
+  });
+
+  it("sends a show's Value 4 Value block in the API's field names, and null to clear it", async () => {
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const client = new ZpodApiClient({
+      token: "zpod_live_test",
+      baseUrl: "https://zpod.cc",
+      fetchImpl: mockFetch((url, init) => {
+        calls.push({ method: String(init?.method || "GET"), url, body: typeof init?.body === "string" ? init.body : undefined });
+        return { status: 200, body: { ok: true } };
+      }),
+    });
+    const update = MCP_TOOLS.find((t) => t.name === "update_show")!;
+    expect((update.inputSchema.properties as Record<string, unknown>).value).toBeTruthy();
+    await callMcpTool(
+      "update_show",
+      {
+        show_id: "s1",
+        value: {
+          type: "lightning",
+          method: "keysend",
+          recipients: [
+            { name: "Host", type: "node", address: "03abc", split: 95, custom_key: "696969", custom_value: "v" },
+            { name: "App", type: "lnaddress", address: "fees@app.example", split: 5, fee: true },
+          ],
+        },
+      },
+      client,
+    );
+    expect(calls.at(-1)).toMatchObject({ method: "PATCH", url: "https://zpod.cc/api/v1/shows/s1" });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({
+      value: {
+        type: "lightning",
+        method: "keysend",
+        recipients: [
+          { name: "Host", type: "node", address: "03abc", split: 95, customKey: "696969", customValue: "v" },
+          { name: "App", type: "lnaddress", address: "fees@app.example", split: 5, fee: true },
+        ],
+      },
+    });
+    await callMcpTool("update_show", { show_id: "s1", value: null }, client);
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ value: null });
+  });
+
+
+  it("passes soundbites through episode create and update", async () => {
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const client = new ZpodApiClient({
+      token: "zpod_live_test",
+      baseUrl: "https://zpod.cc",
+      fetchImpl: mockFetch((url, init) => {
+        calls.push({ method: String(init?.method || "GET"), url, body: typeof init?.body === "string" ? init.body : undefined });
+        return { status: 200, body: { ok: true } };
+      }),
+    });
+    const bite = [{ startTime: 30, duration: 45, title: "The Hook" }];
+    await callMcpTool("create_episode", { show_id: "s1", title: "One", soundbites: bite }, client);
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ title: "One", soundbites: bite });
+    await callMcpTool("update_episode", { episode_id: "e1", soundbites: [] }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "PATCH", url: "https://zpod.cc/api/v1/episodes/e1" });
+    expect(JSON.parse(calls.at(-1)!.body!)).toEqual({ soundbites: [] });
+    const schema = MCP_TOOLS.find((t) => t.name === "update_episode")!.inputSchema as { properties: Record<string, { maxItems?: number }> };
+    expect(schema.properties.soundbites?.maxItems).toBe(1);
+  });
+
+
+
+  it("reads a transcript as its paging facts, then the words as plain text", async () => {
+    const calls: string[] = [];
+    const client = new ZpodApiClient({
+      token: "zpod_live_test",
+      baseUrl: "https://zpod.cc",
+      fetchImpl: mockFetch((url) => {
+        calls.push(url);
+        if (url.includes("/episodes/missing/")) return { status: 404, body: { error: "no_transcript", message: "This episode has no transcript." } };
+        if (url.endsWith("/chapters")) return { status: 200, body: { version: "1.2.0", chapters: [{ startTime: 0, title: "Welcome" }] } };
+        return {
+          status: 200,
+          body: { episodeId: "e1", format: "timed", source: "vtt", durationSeconds: 60, offset: 0, nextOffset: 12, totalChars: 30, text: "[0:00] Ann Lee: Hello." },
+        };
+      }),
+    });
+    const page = await callMcpTool("get_transcript", { episode_id: "e1", format: "timed", offset: 0, limit: 1000 }, client);
+    expect(Object.fromEntries(new URL(calls.at(-1)!).searchParams)).toEqual({ format: "timed", offset: "0", limit: "1000" });
+    expect(new URL(calls.at(-1)!).pathname).toBe("/api/v1/episodes/e1/transcript");
+    expect(page.isError).toBe(false);
+    expect(page.content).toHaveLength(2);
+    expect(JSON.parse(page.content[0]!.text)).toEqual({ episodeId: "e1", format: "timed", source: "vtt", durationSeconds: 60, offset: 0, nextOffset: 12, totalChars: 30 });
+    expect(page.content[1]!.text).toBe("[0:00] Ann Lee: Hello.");
+
+    await callMcpTool("get_transcript", { episode_id: "e1" }, client);
+    expect(calls.at(-1)).toBe("https://zpod.cc/api/v1/episodes/e1/transcript");
+
+    const none = await callMcpTool("get_transcript", { episode_id: "missing" }, client);
+    expect(none.isError).toBe(true);
+    expect(none.content[0]!.text).toContain("no_transcript");
+    expect((await callMcpTool("get_transcript", {}, client)).isError).toBe(true);
+
+    const chapters = await callMcpTool("get_chapters", { episode_id: "e1" }, client);
+    expect(calls.at(-1)).toBe("https://zpod.cc/api/v1/episodes/e1/chapters");
+    expect(JSON.parse(chapters.content[0]!.text)).toEqual({ version: "1.2.0", chapters: [{ startTime: 0, title: "Welcome" }] });
+  });
+
+  it("reads statistics and episode launches", async () => {
+    const calls: string[] = [];
+    const client = new ZpodApiClient({
+      token: "zpod_live_test",
+      baseUrl: "https://zpod.cc",
+      fetchImpl: mockFetch((url) => {
+        calls.push(url);
+        return { status: 200, body: { ok: true } };
+      }),
+    });
+    await callMcpTool("get_episode_launches", { show_id: "s 1", limit: 5 }, client);
+    expect(calls.at(-1)).toBe("https://zpod.cc/api/v1/shows/s%201/launches?limit=5");
+    await callMcpTool("get_episode_launches", { show_id: "s1" }, client);
+    expect(calls.at(-1)).toBe("https://zpod.cc/api/v1/shows/s1/launches");
+    expect((await callMcpTool("get_episode_launches", {}, client)).isError).toBe(true);
+    await callMcpTool("get_show_stats", { show_id: "s1" }, client);
+    expect(new URL(calls.at(-1)!).pathname).toBe("/api/v1/shows/s1/stats");
+    await callMcpTool("get_episode_stats", { episode_id: "e1" }, client);
+    expect(new URL(calls.at(-1)!).pathname).toBe("/api/v1/episodes/e1/stats");
+  });
+
+  it("deletes an episode only with confirm, through the API's own checks", async () => {
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const client = new ZpodApiClient({
+      token: "zpod_live_test",
+      baseUrl: "https://zpod.cc",
+      fetchImpl: mockFetch((url, init) => {
+        calls.push({ method: String(init?.method || "GET"), url, body: typeof init?.body === "string" ? init.body : undefined });
+        return { status: 202, body: { step: "email_sent" } };
+      }),
+    });
+    const refused = await callMcpTool("delete_episode", { episode_id: "e1" }, client);
+    expect(refused.isError).toBe(true);
+    expect(calls).toHaveLength(0);
+    await callMcpTool("delete_episode", { episode_id: "e1", confirm: true, confirm_name: "Episode One" }, client);
+    expect(calls.at(-1)).toMatchObject({ method: "POST", url: "https://zpod.cc/api/v1/episodes/e1/delete" });
+    expect(JSON.parse(calls.at(-1)!.body!)).toMatchObject({ confirm: true, confirmName: "Episode One" });
   });
 
   it("sets transcript generation on shows and episodes", async () => {
