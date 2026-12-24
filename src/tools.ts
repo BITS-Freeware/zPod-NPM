@@ -447,7 +447,7 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "update_episode",
     description:
-      "Patch episode metadata; send only the fields to change. On a published or unlisted episode the token also needs the publish scope, published_at must stay as it is (409 published_date_locked), and the GUID and audio never change; a published episode's feed refreshes.",
+      "Patch episode metadata; send only the fields to change. On a published or unlisted episode the token also needs the publish scope, published_at must stay as it is (409 published_date_locked), and the GUID never changes; a published episode's feed refreshes. To replace the audio, use get_upload_url and commit_media.",
     inputSchema: {
       type: "object",
       required: ["episode_id"],
@@ -475,7 +475,7 @@ export const MCP_TOOLS: McpTool[] = [
   {
     name: "get_upload_url",
     description:
-      "Presign an audio PUT URL. The file must be MP3, or AAC in M4A or MP4; commit refuses anything else. PUT with the returned headers. Never pass base64 audio through this tool.",
+      "Presign an audio PUT URL for a draft, scheduled, published, or unlisted episode; then PUT the file and call commit_media. On a published or unlisted episode this replaces its audio, and the token also needs the publish scope. The file must be MP3, or AAC in M4A or MP4; commit refuses anything else. PUT with the returned headers. Never pass base64 audio through this tool.",
     inputSchema: {
       type: "object",
       required: ["episode_id", "byte_size"],
@@ -490,7 +490,8 @@ export const MCP_TOOLS: McpTool[] = [
   },
   {
     name: "commit_media",
-    description: "Bind a completed audio upload ticket. Episode stays draft. Fires media.ready for webhooks.",
+    description:
+      "Bind a completed audio upload ticket to its episode. The status never changes. On a published or unlisted episode this replaces the audio in place, like Studio's Replace Audio (publish scope needed): the same episode, GUID, publish date, title, and notes, and the feed shows the new file on its next fetch. A soundbite past the end of the new audio is cleared (soundbiteCleared). Committing the same ticket again changes nothing. Fires media.ready for webhooks, and episode.updated for a published episode.",
     inputSchema: {
       type: "object",
       required: ["episode_id", "ticket"],
