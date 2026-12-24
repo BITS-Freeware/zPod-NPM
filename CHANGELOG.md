@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.42.0
+
+Replace the audio of a published episode, as Studio's Replace Audio does. Release it only once zPod 1.205.0 is live; until then zPod answers 409 `episode_not_draft` on a published episode, as before.
+
+- `get_upload_url` and `commit_media` work on published and unlisted episodes. Commit replaces the audio in place: the episode, its GUID, publish date, status, title, and notes stay, and the feed shows the new file on its next fetch. Both calls then also need the `publish` scope.
+- `commit_media` clears a soundbite past the end of the new audio and says so (`soundbiteCleared`). Committing the same ticket again changes nothing, so a commit that timed out can be retried.
+- `update_episode` no longer says the audio never changes; it points to `get_upload_url` and `commit_media`.
+
 ## 1.41.0
 
 The package now has the same tools as the hosted server at `https://zpod.cc/mcp`. Until now it lacked 23 of them. Release it only once zPod serves `GET /api/v1/episodes/{id}/transcript` and `GET /api/v1/shows/{id}/launches`; every other tool here already works against zPod today.

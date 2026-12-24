@@ -87,9 +87,9 @@ Both ways need a paid plan, the same as creating an API token.
 | `get_transcript` | Returns an episode's transcript as text, with times and real speaker names, in pages of whole paragraphs. Needs the `episodes:read` scope. |
 | `get_chapters` | Returns an episode's chapters JSON, to edit and save with `set_chapters`. Needs the `episodes:read` scope. |
 | `create_episode` | Creates a draft episode. It never publishes. |
-| `update_episode` | Updates an episode's details. A published episode also needs the `publish` scope; its date, GUID, and audio never change. |
-| `get_upload_url` | Returns a presigned URL for uploading episode audio. |
-| `commit_media` | Attaches an uploaded audio file to the episode. |
+| `update_episode` | Updates an episode's details. A published episode also needs the `publish` scope; its date and GUID never change. |
+| `get_upload_url` | Returns a presigned URL for uploading episode audio. On a published episode it starts a Replace Audio and also needs the `publish` scope. |
+| `commit_media` | Attaches an uploaded audio file to the episode. On a published episode it replaces the audio in place (`publish` scope): the episode, GUID, and publish date stay. |
 | `get_artwork_upload_url` | Returns a presigned URL for episode artwork. |
 | `commit_artwork` | Attaches uploaded artwork. |
 | `set_chapters` | Replaces the episode's Podcasting 2.0 chapters. |
